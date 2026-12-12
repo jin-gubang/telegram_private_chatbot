@@ -3,6 +3,7 @@
 // 1. 私聊逻辑增加 Username 强制检查，未设置则拦截。
 // 2. /info 指令增加显示用户的完整姓名 (Full Name) 和 Username。
 // 3. 新用户第一次联系建话题时，在话题里推送一条基本信息 (User ID/Full Name/Username)。
+// 4. /info 话题标题做 Markdown 转义（下划线会导致整条发送失败），失败时降级纯文本重发。
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -814,8 +815,14 @@ async function handleAdminReply(msg, env, ctx) {
       const username = r.username ? `@${r.username}` : "未设置";
       const fullName = ((r.first_name || "") + " " + (r.last_name || "")).trim() || "未知";
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nName: \`${fullName}\`\nUsername: \`${username}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
+      // [本地修改] 话题标题含 @jin_gubang 这类下划线时 Markdown 解析会失败导致整条发不出, 须转义
+      const topicTitle = (userRec?.title || "未知").replace(/([_*`\[])/g, "\\$1");
+      const info = `👤 **用户信息**\nUID: \`${userId}\`\nName: \`${fullName}\`\nUsername: \`${username}\`\nTopic ID: \`${threadId}\`\n话题标题: ${topicTitle}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
+      const sendRes = await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
+      if (!sendRes.ok) {
+          Logger.warn('info_send_failed', { userId, threadId, description: sendRes.description });
+          await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info.replace(/\*\*/g, "").replace(/`/g, "") });
+      }
       return;
   }
 
