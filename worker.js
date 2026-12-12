@@ -4,6 +4,7 @@
 // 2. /info 指令增加显示用户的完整姓名 (Full Name) 和 Username。
 // 3. 新用户第一次联系建话题时，在话题里推送一条基本信息 (User ID/Full Name/Username)。
 // 4. /info 话题标题做 Markdown 转义（下划线会导致整条发送失败），失败时降级纯文本重发。
+// 5. /merge（别名 /hebing）：在哪个话题运行就保留哪个话题，删除同一用户的另一个话题。
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -733,6 +734,13 @@ async function handleAdminReply(msg, env, ctx) {
       return;
   }
 
+  // [本地修改] /merge（别名 /hebing）：保留当前话题，删除同一用户的另一个话题。
+  // 孤儿话题（无映射）里也能运行，所以要在查 userId 之前处理。
+  if (/^\/(merge|hebing)(@\w+)?(\s|$)/.test(text)) {
+      await handleMergeCommand(msg, env);
+      return;
+  }
+
   // 优先通过 thread 映射快速反查用户，缺失时再降级全量扫描
   let userId = null;
   const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
@@ -1109,6 +1117,97 @@ async function handleCallbackQuery(query, env, ctx) {
  * @param {number} threadId - 当前话题ID（通常在General话题中调用）
  * @param {object} env - 环境变量对象
  */
+// [本地修改] /merge（别名 /hebing）：在哪个话题运行就保留哪个，删除同一用户的另一个话题。
+// 用法：
+//   当前话题是用户现用话题：/merge <旧话题ID或话题链接> 删旧话题；不带参数只报告现状
+//     （孤儿重复话题不在 KV 里，机器人无从知道，必须给 ID/链接）。
+//   当前话题是孤儿话题：回复基本信息推送发 /merge，或 /merge <现用话题ID>，
+//     映射切到当前话题并删除现用话题。
+async function handleMergeCommand(msg, env) {
+    const threadId = msg.message_thread_id;
+    const text = (msg.text || "").trim();
+    const reply = (t) => tgCall(env, "sendMessage", withMessageThreadId({
+        chat_id: env.SUPERGROUP_ID, text: t
+    }, threadId));
+
+    if (!threadId || Number(threadId) === 1) {
+        await reply("⚠️ 请在具体的话题里运行 /merge，不要在 General 里运行。");
+        return;
+    }
+
+    const arg = text.replace(/^\/(merge|hebing)(@\w+)?\s*/, "").trim();
+    let otherThread = null;
+    const linkMatch = arg.match(/t\.me\/c\/\d+\/(\d+)/);
+    if (linkMatch) otherThread = Number(linkMatch[1]);
+    else if (/^\d+$/.test(arg)) otherThread = Number(arg);
+
+    const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
+
+    if (mappedUser) {
+        // 当前话题就是现用话题：删参数指定的另一个话题
+        if (!otherThread) {
+            await reply(`ℹ️ 当前话题 ${threadId} 已是用户 ${mappedUser} 的现用话题。\n重复的孤儿话题不在记录里，机器人找不到；要删它请在本话题发 /merge <旧话题ID或链接>，或去旧话题回复基本信息推送发 /merge（那样会保留旧话题、删本话题）。`);
+            return;
+        }
+        if (otherThread === Number(threadId)) {
+            await reply("⚠️ 参数就是当前话题，不能删自己。");
+            return;
+        }
+        const otherUser = await env.TOPIC_MAP.get(`thread:${otherThread}`);
+        if (otherUser && String(otherUser) !== String(mappedUser)) {
+            await reply(`⚠️ 话题 ${otherThread} 属于另一个用户 ${otherUser}，已取消，未删除任何话题。`);
+            return;
+        }
+        const del = await tgCall(env, "deleteForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: otherThread });
+        await env.TOPIC_MAP.delete(`thread:${otherThread}`);
+        await env.TOPIC_MAP.delete(`thread_ok:${otherThread}`);
+        await reply(del.ok
+            ? `✅ 已合并：保留当前话题 ${threadId}，删除话题 ${otherThread}。用户 ${mappedUser} 的消息继续进本话题。`
+            : `⚠️ 删除话题 ${otherThread} 失败：${del.description || "未知错误"}（可能话题已不存在）`);
+        return;
+    }
+
+    // 当前话题是孤儿话题：先确定是哪个用户，再把映射切过来、删现用话题
+    let userId = null;
+    const replyText = msg.reply_to_message?.text || msg.reply_to_message?.caption || "";
+    const uidMatch = replyText.match(/User ID:\s*(\d+)/);
+    if (uidMatch) userId = uidMatch[1];
+    if (!userId && otherThread) {
+        const otherUser = await env.TOPIC_MAP.get(`thread:${otherThread}`);
+        if (otherUser) userId = String(otherUser);
+    }
+    if (!userId) {
+        await reply("⚠️ 当前话题没有用户映射，机器人不知道这是谁的话题。\n请回复本话题里的基本信息推送（带 User ID 的那条）再发 /merge，或发 /merge <现用话题ID>。");
+        return;
+    }
+
+    const userKey = `user:${userId}`;
+    const prevRec = await safeGetJSON(env, userKey, null);
+    const prevThread = prevRec?.thread_id ? Number(prevRec.thread_id) : null;
+    if (prevThread === Number(threadId)) {
+        await env.TOPIC_MAP.put(`thread:${threadId}`, String(userId));
+        await reply(`ℹ️ 当前话题 ${threadId} 本来就是用户 ${userId} 的现用话题，映射已补齐，无需合并。`);
+        return;
+    }
+
+    await env.TOPIC_MAP.put(userKey, JSON.stringify({
+        thread_id: Number(threadId),
+        title: prevRec?.title || "User",
+        closed: false
+    }));
+    await env.TOPIC_MAP.put(`thread:${threadId}`, String(userId));
+    await tgCall(env, "reopenForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
+
+    let deletedNote = "该用户此前没有现用话题";
+    if (prevThread) {
+        await env.TOPIC_MAP.delete(`thread:${prevThread}`);
+        await env.TOPIC_MAP.delete(`thread_ok:${prevThread}`);
+        const del = await tgCall(env, "deleteForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: prevThread });
+        deletedNote = del.ok ? `已删除原话题 ${prevThread}` : `原话题 ${prevThread} 删除失败：${del.description || "未知错误"}`;
+    }
+    await reply(`✅ 已合并：保留当前话题 ${threadId}，${deletedNote}。用户 ${userId} 的消息改进本话题。`);
+}
+
 async function handleCleanupCommand(threadId, env) {
     const lockKey = "cleanup:lock";
     const locked = await env.TOPIC_MAP.get(lockKey);
