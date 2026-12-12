@@ -5,6 +5,7 @@
 // 3. 新用户第一次联系建话题时，在话题里推送一条基本信息 (User ID/Full Name/Username)。
 // 4. /info 话题标题做 Markdown 转义（下划线会导致整条发送失败），失败时降级纯文本重发。
 // 5. /merge（别名 /hebing）：在哪个话题运行就保留哪个话题，删除同一用户的另一个话题。
+// 6. /delete（别名 /shanchu）：删除当前话题（或参数指定的话题），并清掉对应用户映射。
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -741,6 +742,12 @@ async function handleAdminReply(msg, env, ctx) {
       return;
   }
 
+  // [本地修改] /delete（别名 /shanchu）：删除当前话题或参数指定的话题，孤儿话题里也能运行
+  if (/^\/(delete|shanchu)(@\w+)?(\s|$)/.test(text)) {
+      await handleDeleteCommand(msg, env);
+      return;
+  }
+
   // 优先通过 thread 映射快速反查用户，缺失时再降级全量扫描
   let userId = null;
   const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
@@ -1206,6 +1213,45 @@ async function handleMergeCommand(msg, env) {
         deletedNote = del.ok ? `已删除原话题 ${prevThread}` : `原话题 ${prevThread} 删除失败：${del.description || "未知错误"}`;
     }
     await reply(`✅ 已合并：保留当前话题 ${threadId}，${deletedNote}。用户 ${userId} 的消息改进本话题。`);
+}
+
+// [本地修改] /delete（别名 /shanchu）：删除当前话题；带参数（话题ID或链接）删指定话题。
+// 若话题是某用户的现用话题，一并清掉映射（验证状态保留，下次联系建新话题）。
+// 删除后话题里发不了消息，结果报到 General。
+async function handleDeleteCommand(msg, env) {
+    const threadId = msg.message_thread_id;
+    const text = (msg.text || "").trim();
+    const report = (t) => tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, text: t });
+
+    const arg = text.replace(/^\/(delete|shanchu)(@\w+)?\s*/, "").trim();
+    let target = null;
+    const linkMatch = arg.match(/t\.me\/c\/\d+\/(\d+)/);
+    if (linkMatch) target = Number(linkMatch[1]);
+    else if (/^\d+$/.test(arg)) target = Number(arg);
+    else if (threadId && Number(threadId) !== 1) target = Number(threadId);
+
+    if (!target || target === 1) {
+        await report("⚠️ 请在要删除的话题里发 /delete，或发 /delete <话题ID或链接>。General 不能删。");
+        return;
+    }
+
+    const mappedUser = await env.TOPIC_MAP.get(`thread:${target}`);
+    const del = await tgCall(env, "deleteForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: target });
+    if (!del.ok) {
+        await report(`⚠️ 删除话题 ${target} 失败：${del.description || "未知错误"}（可能话题已不存在）`);
+        return;
+    }
+    await env.TOPIC_MAP.delete(`thread:${target}`);
+    await env.TOPIC_MAP.delete(`thread_ok:${target}`);
+    let note = "";
+    if (mappedUser) {
+        const rec = await safeGetJSON(env, `user:${mappedUser}`, null);
+        if (rec && Number(rec.thread_id) === target) {
+            await env.TOPIC_MAP.delete(`user:${mappedUser}`);
+            note = `，已清用户 ${mappedUser} 的映射（下次联系建新话题）`;
+        }
+    }
+    await report(`🗑️ 已删除话题 ${target}${note}。`);
 }
 
 async function handleCleanupCommand(threadId, env) {
