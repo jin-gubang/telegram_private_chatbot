@@ -2,6 +2,7 @@
 // 本地修改（同步上游时保留）：
 // 1. 私聊逻辑增加 Username 强制检查，未设置则拦截。
 // 2. /info 指令增加显示用户的完整姓名 (Full Name) 和 Username。
+// 3. 新用户第一次联系建话题时，在话题里推送一条基本信息 (User ID/Full Name/Username)。
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -1270,6 +1271,18 @@ async function createTopic(from, key, env, userId) {
     await env.TOPIC_MAP.put(key, JSON.stringify(rec));
     if (userId) {
         await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
+    }
+    // [本地修改] 第一次联系: 在新话题里推送对方基本信息, 失败不影响转发
+    try {
+        const fullName = ((from.first_name || "") + " " + (from.last_name || "")).trim() || "未知";
+        const username = from.username ? `@${from.username}` : "未设置";
+        await tgCall(env, "sendMessage", {
+            chat_id: env.SUPERGROUP_ID,
+            message_thread_id: rec.thread_id,
+            text: `User ID: ${userId}\nFull Name: ${fullName}\nUsername: ${username}`
+        });
+    } catch (e) {
+        Logger.warn('new_user_info_push_failed', { userId, threadId: rec.thread_id });
     }
     return rec;
 }
