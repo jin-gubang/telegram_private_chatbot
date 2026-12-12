@@ -765,7 +765,17 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   // 如果找不到用户，说明可能是在普通话题，或者数据丢失，直接返回
-  if (!userId) return; 
+  // [本地修改] 但指令类消息要回一句提示，否则在陈旧/孤儿话题里发 /info 看起来像机器人死了
+  if (!userId) {
+      if (["/close", "/open", "/reset", "/trust", "/ban", "/unban", "/info"].includes(text)) {
+          await tgCall(env, "sendMessage", {
+              chat_id: env.SUPERGROUP_ID,
+              message_thread_id: threadId,
+              text: "⚠️ 当前话题没有用户映射（可能是映射已清掉后留下的陈旧话题），指令无法识别是哪个用户。\n处理：/delete 删除本话题；若本话题里有基本信息推送，可回复它发 /merge 把映射切回本话题；或让用户再发一条私聊，会新建话题。"
+          });
+      }
+      return;
+  }
 
   // --- 指令区域 ---
 
