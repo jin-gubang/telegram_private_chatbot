@@ -1231,7 +1231,21 @@ async function handleMergeCommand(msg, env) {
 async function handleDeleteCommand(msg, env) {
     const threadId = msg.message_thread_id;
     const text = (msg.text || "").trim();
-    const report = (t) => tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, text: t });
+    // 报告发到 General 并附上指向报告本身的链接：话题删掉后客户端会把人踢出群视图，
+    // 机器人没法控制客户端跳转，只能给一个可点的链接回到 General。
+    const report = async (t) => {
+        const res = await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, text: t });
+        const msgId = res?.result?.message_id;
+        if (res?.ok && msgId) {
+            const internalId = String(env.SUPERGROUP_ID).replace(/^-100/, "");
+            await tgCall(env, "editMessageText", {
+                chat_id: env.SUPERGROUP_ID,
+                message_id: msgId,
+                text: `${t}\n👉 回到 General：https://t.me/c/${internalId}/${msgId}`
+            });
+        }
+        return res;
+    };
 
     const arg = text.replace(/^\/(delete|shanchu)(@\w+)?\s*/, "").trim();
     let target = null;
