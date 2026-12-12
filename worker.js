@@ -1248,7 +1248,11 @@ async function handleDeleteCommand(msg, env) {
         const rec = await safeGetJSON(env, `user:${mappedUser}`, null);
         if (rec && Number(rec.thread_id) === target) {
             await env.TOPIC_MAP.delete(`user:${mappedUser}`);
-            note = `，已清用户 ${mappedUser} 的映射（下次联系建新话题）`;
+            // [本地修改] 报告里带上 @用户名（纯文本自动成链接），方便删除后点击联系对方
+            const chatInfo = await tgCall(env, "getChat", { chat_id: mappedUser });
+            const uname = chatInfo?.result?.username;
+            const userTag = uname ? `（@${uname}）` : "";
+            note = `，已清用户 ${mappedUser}${userTag} 的映射（下次联系建新话题）`;
         }
     }
     await report(`🗑️ 已删除话题 ${target}${note}。`);
