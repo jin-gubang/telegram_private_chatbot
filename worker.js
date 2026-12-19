@@ -6,6 +6,9 @@
 // 4. /info 话题标题做 Markdown 转义（下划线会导致整条发送失败），失败时降级纯文本重发。
 // 5. /merge（别名 /hebing）：在哪个话题运行就保留哪个话题，删除同一用户的另一个话题。
 // 6. /delete（别名 /shanchu）：删除当前话题（或参数指定的话题），并清掉对应用户映射。
+// 7. 人机验证改走 Cloudflare Turnstile（配了 CF_TURNSTILE_SITE_KEY/SECRET_KEY + ROOT_URL 时）：
+//    发验证链接按钮，用户在 ROOT_URL/verify 页过 Turnstile 后自动放行并转发暂存消息；
+//    未配 Turnstile 时回退上游本地题库。
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -396,6 +399,13 @@ export default {
         return new Response("Error: SUPERGROUP_ID must start with -100");
     }
 
+    // [本地修改] Turnstile 验证页（GET 打开页面，POST 提交验证结果）
+    const url = new URL(request.url);
+    if (url.pathname === "/verify") {
+        if (request.method === "GET") return handleVerifyPage(url, normalizedEnv);
+        if (request.method === "POST") return handleVerifySubmit(request, normalizedEnv, ctx);
+    }
+
     if (request.method !== "POST") return new Response("OK");
 
     // 验证 Content-Type
@@ -504,7 +514,7 @@ async function handlePrivateMessage(msg, env, ctx) {
   if (!verified) {
     const isStart = msg.text && msg.text.trim() === "/start";
     const pendingMsgId = isStart ? null : msg.message_id;
-    await sendVerificationChallenge(userId, env, pendingMsgId);
+    await sendVerificationChallenge(userId, env, pendingMsgId, msg.from);
     return;
   }
 
@@ -515,7 +525,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     // 并发兜底：如果已被标记为需要重新验证，直接发起验证并暂停转发/建话题
     const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${userId}`);
     if (needsVerify) {
-        await sendVerificationChallenge(userId, env, msg.message_id || null);
+        await sendVerificationChallenge(userId, env, msg.message_id || null, msg.from);
         return;
     }
 
@@ -861,7 +871,7 @@ async function handleAdminReply(msg, env, ctx) {
 
 // ---------------- 验证模块 (纯本地) ----------------
 
-async function sendVerificationChallenge(userId, env, pendingMsgId) {
+async function sendVerificationChallenge(userId, env, pendingMsgId, fromUser) {
     // 【修复 #1】检查是否已有进行中的验证
     const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
     if (existingChallenge) {
@@ -892,6 +902,10 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
                 }
             }
             Logger.debug('verification_duplicate_skipped', { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
+            // [本地修改] Turnstile 验证进行中又来消息：把验证链接再发一次，免得用户找不到入口
+            if (state.type === "turnstile" && env.ROOT_URL) {
+                await sendTurnstileLink(userId, env, existingChallenge);
+            }
             return;
         }
     }
@@ -903,6 +917,27 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
             chat_id: userId,
             text: "⚠️ 验证请求过于频繁，请5分钟后再试。"
         });
+        return;
+    }
+
+    // [本地修改] 配了 Turnstile 就走 Turnstile，不再出本地题库（题库能被脚本/大模型答掉）
+    if (env.CF_TURNSTILE_SITE_KEY && env.CF_TURNSTILE_SECRET_KEY && env.ROOT_URL) {
+        const verifyId = secureRandomId(CONFIG.VERIFY_ID_LENGTH);
+        const state = {
+            type: "turnstile",
+            pending_ids: pendingMsgId ? [pendingMsgId] : [],
+            userId: userId,
+            from: fromUser ? {
+                id: fromUser.id,
+                first_name: fromUser.first_name || "",
+                last_name: fromUser.last_name || "",
+                username: fromUser.username || ""
+            } : null
+        };
+        await env.TOPIC_MAP.put(`chal:${verifyId}`, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+        await env.TOPIC_MAP.put(`user_challenge:${userId}`, verifyId, { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+        Logger.info('turnstile_verification_sent', { userId, verifyId, pendingCount: state.pending_ids.length });
+        await sendTurnstileLink(userId, env, verifyId);
         return;
     }
 
@@ -956,6 +991,141 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         parse_mode: "Markdown",
         reply_markup: { inline_keyboard: keyboard }
     });
+}
+
+// [本地修改] Turnstile 验证链接消息
+async function sendTurnstileLink(userId, env, verifyId) {
+    const link = `${String(env.ROOT_URL).replace(/\/$/, "")}/verify?t=${verifyId}`;
+    await tgCall(env, "sendMessage", {
+        chat_id: userId,
+        text: "🛡️ **人机验证**\n\n为防止广告骚扰，首次联系需完成验证。点击下方按钮完成验证后，您刚才的消息会自动送达（链接 5 分钟内有效）。",
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "✅ 点击完成验证", url: link }]] }
+    });
+}
+
+function verifyHtmlPage(title, bodyHtml) {
+    return new Response(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:90vh;margin:0;padding:20px;text-align:center}button{font-size:16px;padding:10px 28px;border:0;border-radius:8px;background:#2481cc;color:#fff;margin-top:16px}button:disabled{background:#999}</style></head><body>${bodyHtml}</body></html>`, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+    });
+}
+
+// [本地修改] Turnstile 验证页
+function handleVerifyPage(url, env) {
+    const t = url.searchParams.get("t") || "";
+    if (!/^[a-z0-9]{8,32}$/.test(t) || !env.CF_TURNSTILE_SITE_KEY) {
+        return verifyHtmlPage("验证链接无效", "<h2>⚠️ 验证链接无效</h2><p>请回到 Telegram 重新给机器人发一条消息，获取新的验证链接。</p>");
+    }
+    return verifyHtmlPage("人机验证", `
+        <h2>🛡️ 人机验证</h2>
+        <p>完成下方验证后即可正常对话。</p>
+        <form method="POST" action="/verify">
+            <input type="hidden" name="t" value="${t}">
+            <div class="cf-turnstile" data-sitekey="${env.CF_TURNSTILE_SITE_KEY}" data-callback="onVerified"></div>
+            <button id="submitBtn" type="submit" disabled>提交验证</button>
+        </form>
+        <script>function onVerified(){document.getElementById('submitBtn').disabled=false;}</script>
+        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`);
+}
+
+// [本地修改] Turnstile 验证提交：siteverify 通过后放行并转发暂存消息
+async function handleVerifySubmit(request, env, ctx) {
+    const fail = (msg) => verifyHtmlPage("验证失败", `<h2>❌ 验证失败</h2><p>${msg}</p>`);
+    let form;
+    try {
+        form = await request.formData();
+    } catch (e) {
+        return fail("请求格式错误，请回到 Telegram 重新获取验证链接。");
+    }
+    const verifyId = String(form.get("t") || "");
+    const token = String(form.get("cf-turnstile-response") || "");
+    if (!verifyId || !token) return fail("缺少验证信息，请刷新页面重试。");
+
+    const state = await safeGetJSON(env, `chal:${verifyId}`, null);
+    if (!state || state.type !== "turnstile" || !state.userId) {
+        return fail("验证链接已过期或已使用，请回到 Telegram 重新给机器人发一条消息。");
+    }
+
+    let siteverify;
+    try {
+        const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                secret: env.CF_TURNSTILE_SECRET_KEY,
+                response: token,
+                remoteip: request.headers.get("cf-connecting-ip") || ""
+            })
+        });
+        siteverify = await res.json();
+    } catch (e) {
+        Logger.error('turnstile_siteverify_failed', e, { userId: state.userId });
+        return fail("验证服务暂时不可用，请稍后重试。");
+    }
+    if (!siteverify?.success) {
+        Logger.warn('turnstile_verification_failed', { userId: state.userId, errors: siteverify?.["error-codes"] });
+        return fail("人机验证未通过，请刷新页面重试。");
+    }
+
+    Logger.info('turnstile_verification_passed', { userId: state.userId, verifyId });
+    let fromUser = state.from;
+    if (!fromUser) {
+        const chatInfo = await tgCall(env, "getChat", { chat_id: state.userId });
+        const r = chatInfo?.result || {};
+        fromUser = { id: state.userId, first_name: r.first_name || "", last_name: r.last_name || "", username: r.username || "" };
+    }
+    await completeVerification(state.userId, verifyId, state, env, ctx, fromUser);
+    await tgCall(env, "sendMessage", {
+        chat_id: state.userId,
+        text: "✅ **验证成功**\n\n您现在可以自由对话了。",
+        parse_mode: "Markdown"
+    });
+    return verifyHtmlPage("验证成功", "<h2>✅ 验证成功</h2><p>可以关闭此页面，回到 Telegram 继续对话了。</p>");
+}
+
+// [本地修改] 验证通过后的共同收尾：标记已验证、清理挑战、转发暂存消息
+async function completeVerification(userId, verifyId, state, env, ctx, fromUser) {
+    await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
+    await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+    await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+    await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+
+    let pendingIds = [];
+    if (Array.isArray(state.pending_ids)) pendingIds = state.pending_ids.slice();
+    else if (state.pending) pendingIds = [state.pending];
+    if (pendingIds.length > CONFIG.PENDING_MAX_MESSAGES) {
+        pendingIds = pendingIds.slice(pendingIds.length - CONFIG.PENDING_MAX_MESSAGES);
+    }
+    if (pendingIds.length === 0) return;
+
+    try {
+        let forwardedCount = 0;
+        for (const pendingId of pendingIds) {
+            if (!pendingId) continue;
+            const forwardedKey = `forwarded:${userId}:${pendingId}`;
+            if (await env.TOPIC_MAP.get(forwardedKey)) continue;
+            const fakeMsg = {
+                message_id: pendingId,
+                chat: { id: userId, type: "private" },
+                from: fromUser,
+            };
+            await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
+            await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: 3600 });
+            forwardedCount++;
+        }
+        if (forwardedCount > 0) {
+            await tgCall(env, "sendMessage", {
+                chat_id: userId,
+                text: `📩 刚才的 ${forwardedCount} 条消息已帮您送达。`
+            });
+        }
+    } catch (e) {
+        Logger.error('pending_message_forward_failed', e, { userId });
+        await tgCall(env, "sendMessage", {
+            chat_id: userId,
+            text: "⚠️ 自动发送失败，请重新发送您的消息。"
+        });
+    }
 }
 
 async function handleCallbackQuery(query, env, ctx) {
@@ -1024,13 +1194,7 @@ async function handleCallbackQuery(query, env, ctx) {
                 selectedOption: state.options[selectedIndex]
             });
 
-            // 30天有效期 - 使用配置常量
-            await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
-            await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
-
-            // 【修复 #1】清理所有相关挑战
-            await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+            await completeVerification(userId, verifyId, state, env, ctx, query.from);
 
             await tgCall(env, "editMessageText", {
                 chat_id: userId,
@@ -1039,56 +1203,6 @@ async function handleCallbackQuery(query, env, ctx) {
                 parse_mode: "Markdown"
             });
 
-            const hasPending = (Array.isArray(state.pending_ids) && state.pending_ids.length > 0) || !!state.pending;
-            if (hasPending) {
-                try {
-                    let pendingIds = [];
-                    if (Array.isArray(state.pending_ids)) {
-                        pendingIds = state.pending_ids.slice();
-                    } else if (state.pending) {
-                        pendingIds = [state.pending];
-                    }
-
-                    // 限制一次性转发量，避免用户恶意堆积导致执行超时
-                    if (pendingIds.length > CONFIG.PENDING_MAX_MESSAGES) {
-                        pendingIds = pendingIds.slice(pendingIds.length - CONFIG.PENDING_MAX_MESSAGES);
-                    }
-
-                    let forwardedCount = 0;
-                    for (const pendingId of pendingIds) {
-                        if (!pendingId) continue;
-                        const forwardedKey = `forwarded:${userId}:${pendingId}`;
-                        const alreadyForwarded = await env.TOPIC_MAP.get(forwardedKey);
-                        if (alreadyForwarded) {
-                            Logger.info('message_forward_duplicate_skipped', { userId, messageId: pendingId });
-                            continue;
-                        }
-
-                        const fakeMsg = {
-                            message_id: pendingId,
-                            chat: { id: userId, type: "private" },
-                            from: query.from,
-                        };
-
-                        await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
-                        await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: 3600 });
-                        forwardedCount++;
-                    }
-
-                    if (forwardedCount > 0) {
-                        await tgCall(env, "sendMessage", {
-                            chat_id: userId,
-                            text: `📩 刚才的 ${forwardedCount} 条消息已帮您送达。`
-                        });
-                    }
-                } catch (e) {
-                    Logger.error('pending_message_forward_failed', e, { userId });
-                    await tgCall(env, "sendMessage", {
-                        chat_id: userId,
-                        text: "⚠️ 自动发送失败，请重新发送您的消息。"
-                    });
-                }
-            }
         } else {
             Logger.info('verification_failed', {
                 userId,
