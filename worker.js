@@ -509,7 +509,20 @@ async function handlePrivateMessage(msg, env, ctx) {
       return;
   }
 
-  const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
+  let verified = await env.TOPIC_MAP.get(`verified:${userId}`);
+
+  // [本地修改] KV 最终一致性：刚在验证页通过、几秒内发消息，verified 可能还没传播到本节点，
+  // 会误发第二次验证。延迟复查一次，并以用户记录里的 verified_at 兜底。
+  if (!verified) {
+    await new Promise(r => setTimeout(r, 2000));
+    verified = await env.TOPIC_MAP.get(`verified:${userId}`);
+    if (!verified) {
+        const rec = await safeGetJSON(env, key, null);
+        if (rec?.verified_at && (Date.now() - rec.verified_at) < CONFIG.VERIFIED_EXPIRE_SECONDS * 1000) {
+            verified = "1";
+        }
+    }
+  }
 
   if (!verified) {
     const isStart = msg.text && msg.text.trim() === "/start";
@@ -1086,6 +1099,12 @@ async function handleVerifySubmit(request, env, ctx) {
 // [本地修改] 验证通过后的共同收尾：标记已验证、清理挑战、转发暂存消息
 async function completeVerification(userId, verifyId, state, env, ctx, fromUser) {
     await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
+    // [本地修改] verified_at 写进用户记录作兜底（KV 最终一致性时 verified 键可能读不到）
+    const existingRec = await safeGetJSON(env, `user:${userId}`, null);
+    if (existingRec) {
+        existingRec.verified_at = Date.now();
+        await env.TOPIC_MAP.put(`user:${userId}`, JSON.stringify(existingRec));
+    }
     await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
     await env.TOPIC_MAP.delete(`chal:${verifyId}`);
     await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
