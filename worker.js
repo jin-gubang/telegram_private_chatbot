@@ -1592,7 +1592,7 @@ async function createTopic(from, key, env, userId) {
         await tgCall(env, "sendMessage", {
             chat_id: env.SUPERGROUP_ID,
             message_thread_id: rec.thread_id,
-            text: `User ID: ${userId}\nFull Name: ${fullName}\nUsername: ${username}`
+            text: `User ID: ${userId}\nFull Name: ${fullName}\nUsername: ${username}\nTopic ID: ${rec.thread_id}`
         });
     } catch (e) {
         Logger.warn('new_user_info_push_failed', { userId, threadId: rec.thread_id });
