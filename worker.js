@@ -1359,7 +1359,8 @@ async function handleMergeCommand(msg, env) {
 }
 
 // [本地修改] /delete（别名 /shanchu）：删除当前话题；带参数（话题ID或链接）删指定话题。
-// 若话题是某用户的现用话题，一并清掉映射（验证状态保留，下次联系建新话题）。
+// 若话题是某用户的现用话题，一并清掉映射并封禁该用户（2026-12-20 用户定：删除即封禁，
+// 否则已验证状态未过期时下次联系会直接建新话题进来）。删陈旧重复话题（映射指向别处）不封禁。
 // 删除后话题里发不了消息，结果报到 General。
 async function handleDeleteCommand(msg, env) {
     const threadId = msg.message_thread_id;
@@ -1405,11 +1406,12 @@ async function handleDeleteCommand(msg, env) {
         const rec = await safeGetJSON(env, `user:${mappedUser}`, null);
         if (rec && Number(rec.thread_id) === target) {
             await env.TOPIC_MAP.delete(`user:${mappedUser}`);
+            await env.TOPIC_MAP.put(`banned:${mappedUser}`, "1");
             // [本地修改] 报告里带上 @用户名（纯文本自动成链接），方便删除后点击联系对方
             const chatInfo = await tgCall(env, "getChat", { chat_id: mappedUser });
             const uname = chatInfo?.result?.username;
             const userTag = uname ? `（@${uname}）` : "";
-            note = `，已清用户 ${mappedUser}${userTag} 的映射（下次联系建新话题）`;
+            note = `，已清用户 ${mappedUser}${userTag} 的映射并封禁`;
         }
     }
     await report(`🗑️ 已删除话题 ${target}${note}。`);
